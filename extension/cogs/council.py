@@ -17,6 +17,8 @@ from ..providers import mightpulse
 from ..settings import SettingsStore
 from ..vote_storage import VoteStore
 from ..voting import parse_ranking
+from ..vote_import import identify_voters_for_vote, read_voter_cards
+from .vote_import_view import CHOICES, VoteImportView
 
 logger = logging.getLogger("extension")
 ANSWERS = [app_commands.Choice(name="Yes", value="YES"),
@@ -952,6 +954,62 @@ class Council(commands.Cog):
         except ValueError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
             return False
+
+    @app_commands.command(name="vote_import", description="Admin: import and review in-game voter screenshots.")
+    @app_commands.guild_only()
+    async def vote_import(self, interaction: discord.Interaction,
+                          screenshot: discord.Attachment, screenshot_2: discord.Attachment = None,
+                          screenshot_3: discord.Attachment = None, screenshot_4: discord.Attachment = None,
+                          screenshot_5: discord.Attachment = None, screenshot_6: discord.Attachment = None,
+                          screenshot_7: discord.Attachment = None, screenshot_8: discord.Attachment = None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            self.require_admin(interaction)
+            vote = self.current_manual_vote(interaction.guild_id)
+            if vote["vote_type"] == "RANKED":
+                raise ValueError("Screenshot import supports two-choice votes, not ranked ballots.")
+            kingdoms = self.settings.get_json("whitelist_kids", [])
+            if len(kingdoms) != 1:
+                raise ValueError("Screenshot import requires exactly one configured kingdom.")
+            kingdom = int(kingdoms[0])
+            images = []
+            for attachment in (screenshot, screenshot_2, screenshot_3, screenshot_4,
+                               screenshot_5, screenshot_6, screenshot_7, screenshot_8):
+                if attachment is None:
+                    continue
+                if attachment.size > 8 * 1024 * 1024:
+                    raise ValueError("Each screenshot must be at most 8 MB.")
+                images.append(await attachment.read())
+            rows = await asyncio.to_thread(self._detect_import_rows, images)
+            if not rows:
+                raise ValueError("No voters found. Upload the Voted Members screenshots for this vote.")
+            candidates, warnings = await identify_voters_for_vote(rows, kingdom, vote)
+            view = VoteImportView(self, vote, interaction.user.id, kingdom, rows, candidates, warnings)
+            await interaction.followup.send(view.render(), view=view, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+        except Exception:
+            logger.exception("Screenshot vote import failed")
+            await interaction.followup.send("Could not read the screenshots or look up voters. No ballots saved.",
+                                            ephemeral=True)
+
+    @staticmethod
+    def _detect_import_rows(images):
+        from PIL import Image, UnidentifiedImageError
+        from rapidocr import RapidOCR
+
+        engine = RapidOCR()
+        rows = []
+        for i, data in enumerate(images, 1):
+            try:
+                with Image.open(io.BytesIO(data)) as image:
+                    if image.format not in ("PNG", "JPEG", "WEBP") or image.width * image.height > 16_000_000:
+                        raise ValueError("Expected a PNG, JPEG, or WebP of at most 16 megapixels.")
+                rows.extend(read_voter_cards(engine(data), CHOICES))
+            except (ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+                raise ValueError(f"Screenshot {i}: {exc}") from exc
+        return rows
 
     @app_commands.command(name="vote_manual", description="Admin: privately select an alliance's ballot for the current vote.")
     @app_commands.guild_only()

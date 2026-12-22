@@ -34,3 +34,6 @@
 __pycache__/
 *.pyc
 tests/sim/gallery/
+
+
+test_imgs

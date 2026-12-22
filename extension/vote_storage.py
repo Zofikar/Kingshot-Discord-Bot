@@ -214,33 +214,74 @@ class VoteStore:
 
     def cast(self, vote_id, alliance_id, answer, fid, actor, *, now=None,
              manual=False, reason=""):
+        self._cast_batch(vote_id, [(alliance_id, answer, fid)], actor,
+                         now=now, manual=manual, reason=reason)
+
+    def cast_import(self, vote_id, ballots, actor, *, preferences, kingdom):
+        self._cast_batch(vote_id, ballots, actor, manual=True,
+                         reason="Approved in-game screenshot import",
+                         preferences=preferences, kingdom=kingdom)
+
+    def import_preferences(self, guild_id, kingdom):
+        with self._connect() as conn:
+            self._ensure_import_preferences(conn)
+            rows = conn.execute("SELECT fid, aid, preferred FROM vote_import_preferences "
+                                "WHERE guild_id=? AND kingdom=?", (guild_id, kingdom)).fetchall()
+        return ({str(fid): str(aid) for fid, aid, _ in rows},
+                {str(aid): str(fid) for fid, aid, preferred in rows if preferred})
+
+    @staticmethod
+    def _ensure_import_preferences(conn):
+        conn.execute("CREATE TABLE IF NOT EXISTS vote_import_preferences ("
+                     "guild_id INTEGER, kingdom INTEGER, fid INTEGER, aid INTEGER, "
+                     "preferred INTEGER, PRIMARY KEY(guild_id, kingdom, fid))")
+
+    def _cast_batch(self, vote_id, ballots, actor, *, now=None, manual=False, reason="",
+                    preferences=None, kingdom=None):
         now = self._now(now)
         self.expire(now=now)
         if manual and not reason.strip():
             raise ValueError("A manual ballot requires a reason.")
         with self._connect() as conn:
             vote = self._get(conn, vote_id)
-            if vote["vote_type"] == "RANKED":
-                if answer != "ABSTAINED":
-                    answer = json.dumps(validate_ranking(answer, len(json.loads(vote["options"]))))
-            elif answer not in ("YES", "NO", "ABSTAINED"):
-                raise ValueError("Unknown answer.")
-            allowed = ("OPEN", "AWAITS_APPROVAL") if manual else ("OPEN",)
-            if vote["status"] not in allowed:
-                raise ValueError("Voting is closed.")
-            if alliance_id not in {row["aid"] for row in json.loads(vote["electorate"])}:
-                raise ValueError("Alliance is not eligible for this vote.")
-            previous = conn.execute("SELECT answer FROM ballots WHERE vote_id=? "
-                                    "AND alliance_id=?", (vote_id, alliance_id)).fetchone()
-            conn.execute("INSERT INTO ballots VALUES(?,?,?,?,?,?) ON CONFLICT"
-                         "(vote_id,alliance_id) DO UPDATE SET answer=excluded.answer,"
-                         "fid=excluded.fid,actor=excluded.actor,recorded_at=excluded.recorded_at",
-                         (vote_id, alliance_id, answer, fid, actor, now))
-            conn.execute("INSERT INTO ballot_audit(vote_id,alliance_id,answer,fid,"
-                         "actor,recorded_at,manual,reason,previous_answer) "
-                         "VALUES(?,?,?,?,?,?,?,?,?)",
-                         (vote_id, alliance_id, answer, fid, actor, now, int(manual),
-                          reason.strip(), previous[0] if previous else None))
+            for alliance_id, answer, fid in ballots:
+                self._write_ballot(conn, vote, alliance_id, answer, fid, actor, now, manual, reason)
+            if preferences is not None:
+                assignments, preferred = preferences
+                self._ensure_import_preferences(conn)
+                for aid in preferred:
+                    conn.execute("UPDATE vote_import_preferences SET preferred=0 WHERE "
+                                 "guild_id=? AND kingdom=? AND aid=?", (vote["guild_id"], kingdom, aid))
+                for fid, aid in assignments.items():
+                    conn.execute("INSERT INTO vote_import_preferences VALUES(?,?,?,?,?) "
+                                 "ON CONFLICT(guild_id, kingdom, fid) DO UPDATE SET aid=excluded.aid, "
+                                 "preferred=excluded.preferred", (vote["guild_id"], kingdom, fid, aid,
+                                 int(preferred.get(aid) == fid)))
+
+    @staticmethod
+    def _write_ballot(conn, vote, alliance_id, answer, fid, actor, now, manual, reason):
+        vote_id = vote["id"]
+        if vote["vote_type"] == "RANKED":
+            if answer != "ABSTAINED":
+                answer = json.dumps(validate_ranking(answer, len(json.loads(vote["options"]))))
+        elif answer not in ("YES", "NO", "ABSTAINED"):
+            raise ValueError("Unknown answer.")
+        allowed = ("OPEN", "AWAITS_APPROVAL") if manual else ("OPEN",)
+        if vote["status"] not in allowed:
+            raise ValueError("Voting is closed.")
+        if alliance_id not in {row["aid"] for row in json.loads(vote["electorate"])}:
+            raise ValueError("Alliance is not eligible for this vote.")
+        previous = conn.execute("SELECT answer FROM ballots WHERE vote_id=? "
+                                "AND alliance_id=?", (vote_id, alliance_id)).fetchone()
+        conn.execute("INSERT INTO ballots VALUES(?,?,?,?,?,?) ON CONFLICT"
+                     "(vote_id,alliance_id) DO UPDATE SET answer=excluded.answer,"
+                     "fid=excluded.fid,actor=excluded.actor,recorded_at=excluded.recorded_at",
+                     (vote_id, alliance_id, answer, fid, actor, now))
+        conn.execute("INSERT INTO ballot_audit(vote_id,alliance_id,answer,fid,"
+                     "actor,recorded_at,manual,reason,previous_answer) "
+                     "VALUES(?,?,?,?,?,?,?,?,?)",
+                     (vote_id, alliance_id, answer, fid, actor, now, int(manual),
+                      reason.strip(), previous[0] if previous else None))
 
     @staticmethod
     def _participation(conn, vote):

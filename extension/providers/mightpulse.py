@@ -296,6 +296,23 @@ async def fetch_kingdom_alliance_power_ranking(
     return normalized
 
 
+async def fetch_alliance_roster(kid: int, tag: str) -> list[dict] | None:
+    """Read the lightweight MightPulse roster, not the per-member refresh."""
+    client = MightPulseAPI(_config.api_key, base_url=API_BASE)
+    response = await client.alliance(kid, tag, include="roster", wait=0)
+    data = response.data
+    if response.status != 200 or not isinstance(data, dict) or data.get("ok") is False:
+        return None
+    containers = (data, data.get("alliance"), data.get("roster"))
+    for container in containers:
+        if isinstance(container, dict):
+            for key in ("roster", "members"):
+                members = container.get(key)
+                if isinstance(members, list):
+                    return members
+    return None
+
+
 async def fetch_alliance_data(
         kid: int,
         tag: str,
